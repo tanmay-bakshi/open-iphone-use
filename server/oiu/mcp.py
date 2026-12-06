@@ -49,9 +49,9 @@ def tools():
         props = {} if name in ("list_devices", "list_candidates") else {"device_id": {"type": "string"}}
         if name == 'create_device': props = {'udid': {'type': 'string'}}
         if name in ('get_latest_screenshot', *ACTIONS):
-            props['image_mode'] = {'type': 'string', 'enum': ['full', 'preview', 'none'], 'description': 'full returns the native JPEG, preview returns a JPEG with longest edge up to 640 pixels, none returns metadata and screenHash only. Legacy tools default to full. Tree, ref and batch tools default to none. screenHash is SHA-256 of the native JPEG, independent of preview sizing.'}
+            props['image_mode'] = {'type': 'string', 'enum': ['full', 'preview', 'none'], 'description': 'full: native JPEG; preview: longest edge up to 640px; none: metadata and screenHash only. Defaults: legacy tools full, tree/ref/batch none.'}
         if name in ACTIONS:
-            props["expected_frame_id"] = {"type": "string", "description": "ID of a screenshot from this device after its last input completed, at most 120 seconds old. The frameID that an action's own result returns is valid for the next action, so a new get_latest_screenshot per action is not needed; a frame captured before the last input completed is rejected."}
+            props["expected_frame_id"] = {"type": "string", "description": "Screenshot ID of this device captured after its last input completed, max 120s old; an action's own returned frameID is valid for the next action."}
             props.update({key: {"type": kind} for key, kind in PARAMETERS.get(name, {}).items()})
         if name in ('pointer_tap', 'pointer_move'):
             props['x']['description'] = FRACTION.format(axis='x', size='width')
@@ -66,9 +66,11 @@ def tools():
                  'required': ['operation', *PARAMETERS.get(op, {})], 'additionalProperties': False}
                 for op in ('tap_ref', 'get_ui_tree', 'type_text', 'send_key', 'scroll', 'swipe', 'advance_feed')]}
         if name == 'ensure_session': optional.add('return_app')
-        description = DESCRIPTIONS[name] + ' Choose a device explicitly; an accepted action does not prove the UI changed, so inspect each resulting screen.'
-        if name in ('get_latest_screenshot', *ACTIONS):
-            description += ' Returned frame metadata includes actual width and height in pixels. Coordinates use the full image: x=px/width, y=py/height, origin top-left.'
+        description = DESCRIPTIONS[name] + ' Pick the device explicitly and verify the UI on the returned screen.'
+        if name in ('pointer_tap', 'pointer_move'):
+            description += ' Returned frame metadata has actual pixel width and height; coordinates use the full image: x=px/width, y=py/height, origin top-left.'
+        if name == 'get_latest_screenshot':
+            description += ' Returned frame metadata includes actual width and height in pixels.'
         if name in ('swipe', 'advance_feed', 'scroll'):
             description += ' The UI may still be animating; take a fresh screenshot before targeting.'
         result.append(dict(name=name, description=description,
