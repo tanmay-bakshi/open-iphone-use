@@ -134,6 +134,25 @@ class DisplaySelectionTests(unittest.TestCase):
         self.assertEqual(select_touch_service_id(services, None), 257)
         self.assertEqual(select_touch_service_id(services, 'unknown'), 257)
 
+    def test_accepts_xpc_int_subclasses(self):
+        class FakeXpcUInt64(int):
+            pass
+
+        info = duo_display_info(active_id=2, inner_rot='rot90')
+        for display in info['displays']:
+            display['displayId'] = FakeXpcUInt64(display['displayId'])
+            display['pointScale'] = FakeXpcUInt64(display['pointScale'])
+        chosen = select_display(info)
+        self.assertEqual(type(chosen['display_id']), int)
+        self.assertEqual(chosen['display_id'], 2)
+
+        services = duo_connected_services()
+        for svc in services['connectedServices']:
+            svc['_ServiceID'] = FakeXpcUInt64(svc['_ServiceID'])
+        matched = select_touch_service_id(services, '123-456-789')
+        self.assertEqual(type(matched), int)
+        self.assertEqual(matched, 258)
+
 
 class OrientationTests(unittest.TestCase):
     def test_round_trip_all_orientations(self):

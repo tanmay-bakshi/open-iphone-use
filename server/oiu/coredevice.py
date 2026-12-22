@@ -94,11 +94,15 @@ def default_display():
     return dict(display_id=1, unique_id=None, orientation='rot0', device_name='primary', point_bounds=None)
 
 
+def _is_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
 def select_display(display_info):
     """Select the active integrated display from DeviceInfoService.get_display_info()."""
     if not isinstance(display_info, dict):
         return default_display()
-    displays = [d for d in display_info.get('displays', []) if isinstance(d, dict) and type(d.get('displayId')) is int and not d.get('external')]
+    displays = [d for d in display_info.get('displays', []) if isinstance(d, dict) and _is_int(d.get('displayId')) and not d.get('external')]
     if not displays:
         return default_display()
     integrated = [d for d in displays if isinstance(d.get('type'), dict) and 'integrated' in d['type']]
@@ -113,12 +117,13 @@ def select_display(display_info):
             chosen = lit[0]
         else:
             primary = [d for d in candidates if d.get('primary') is True]
-            chosen = primary[0] if primary else next((d for d in candidates if d['displayId'] == 1), candidates[0])
+            chosen = primary[0] if primary else next((d for d in candidates if int(d['displayId']) == 1), candidates[0])
+    display_id = int(chosen['displayId'])
     return dict(
-        display_id=chosen['displayId'],
+        display_id=display_id,
         unique_id=chosen.get('uniqueId') or None,
         orientation=normalize_orientation(chosen.get('currentOrientation')),
-        device_name=chosen.get('deviceName') or f"display-{chosen['displayId']}",
+        device_name=chosen.get('deviceName') or f"display-{display_id}",
         point_bounds=display_point_bounds(chosen),
     )
 
@@ -129,8 +134,8 @@ def select_touch_service_id(connected_services, unique_id):
         for service in connected_services.get('connectedServices', []):
             if (isinstance(service, dict)
                     and service.get('displayUUID') == unique_id
-                    and type(service.get('_ServiceID')) is int):
-                return service['_ServiceID']
+                    and _is_int(service.get('_ServiceID'))):
+                return int(service['_ServiceID'])
     return DEFAULT_TOUCH_SERVICE_ID
 
 
