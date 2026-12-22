@@ -37,10 +37,9 @@ BUTTONS = dict(home=(0x0C, 0x40), home_button=(0x0C, 0x40), lock=(0x0C, 0x30), v
 WIFI_MAX_BITRATE = 2_000_000
 # A static screen sends no new video frames; resend the last one so captures stay fresh.
 STILL_FRAME_SECONDS = .5
-# PyTCP's userspace stack is a process-global singleton: one USB tunnel, so one USB phone, per
-# server. Wi-Fi phones ride remoted's tunnels and are not limited.
-_usb_tunnel = threading.Lock()
-USB_BUSY = 'Another phone already uses this server\'s USB connection; remove it or connect this phone over Wi-Fi'
+# PyTCP's userspace stack is a process-global singleton. The server runs each phone's
+# CoreDeviceBackend inside its own worker subprocess (oiu.worker) so multiple USB phones can be
+# connected side by side alongside Wi-Fi phones.
 
 
 
@@ -309,21 +308,17 @@ def stream_connection():
 
 @contextlib.asynccontextmanager
 async def tunnel(udid):
-    """USB: our own rootless userspace tunnel. Wi-Fi: ride the tunnel macOS's remoted already
-    keeps to a wirelessly paired phone (no root); remoted may briefly take its RSD connection back,
-    and the backend then reconnects."""
+    """USB: our own rootless userspace tunnel (isolated per phone by oiu.worker). Wi-Fi: ride the
+    tunnel macOS's remoted already keeps to a wirelessly paired phone (no root); remoted may briefly
+    take its RSD connection back, and the backend then reconnects."""
     try:
         from pymobiledevice3.remote.userspace_tunnel import UserspaceRsdTunnel
         from pymobiledevice3.usbmux import list_devices
     except ImportError:
         raise OSError(MISSING_DEPENDENCY) from None
     if any(d.serial == udid and d.is_usb for d in await list_devices()):
-        if not _usb_tunnel.acquire(blocking=False): raise OSError(USB_BUSY)
-        try:
-            async with UserspaceRsdTunnel(serial=udid) as rsd:
-                yield rsd, 'USB'
-        finally:
-            _usb_tunnel.release()
+        async with UserspaceRsdTunnel(serial=udid) as rsd:
+            yield rsd, 'USB'
         return
     from pymobiledevice3.remote.native_tunnel import NativeRemotedTunnel
     native = NativeRemotedTunnel(serial=udid)

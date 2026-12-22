@@ -3,9 +3,10 @@
 The server opens Xcode's CoreDevice services on the phone through an RSD tunnel
 ([pymobiledevice3](https://github.com/doronz88/pymobiledevice3)):
 
-- **Connection:** over USB, pymobiledevice3's in-process userspace tunnel (no root). Over Wi-Fi,
-  the tunnel macOS's `remoted` already keeps to a wirelessly paired phone. `remoted` can take that
-  connection back briefly; the backend then reconnects by itself, as it does after unplugging.
+- **Connection:** over USB, pymobiledevice3's rootless userspace tunnel inside a dedicated worker
+  subprocess per phone (`oiu.worker`). Over Wi-Fi, the tunnel macOS's `remoted` already keeps to a
+  wirelessly paired phone. `remoted` can take that connection back briefly; the backend then
+  reconnects by itself, as it does after unplugging.
 
 - **Screen:** the HEVC stream Xcode mirrors, decoded with VideoToolbox through
   pymobiledevice3's VNC pipeline (keyframe recovery and the RTCP keepalive included). A static
@@ -29,8 +30,8 @@ The server opens Xcode's CoreDevice services on the phone through an RSD tunnel
 - For the stream and input: Xcode 27 or later, opened once with the phone connected so it
   mounts its Developer Disk Image. If the phone shows **Settings › Developer › UI Automation**,
   enable it.
-- One USB phone per server process: the userspace network stack is process-global. Phones on
-  Wi-Fi use remoted's tunnels and can be added alongside it.
+- Multiple USB and Wi-Fi phones can run on one server: each phone gets its own worker subprocess
+  so pymobiledevice3's process-global userspace network stack stays isolated per USB tunnel.
 - The stream does not start while a foreground app uses the camera or microphone.
 
 ## Use

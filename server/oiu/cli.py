@@ -59,8 +59,8 @@ def serve(args):
         registry=Registry(args.state)
         registry.instance_id=os.environ.get("OIU_DAEMON_START_ID") or uuid.uuid4().hex
         def backend(device):
-            from .coredevice import CoreDeviceBackend
-            return CoreDeviceBackend(device,device.udid)
+            from .worker import WorkerBackend
+            return WorkerBackend(device,device.udid)
         if not args.no_control:
             registry.backend_factory=backend
             for device in registry.devices.values():

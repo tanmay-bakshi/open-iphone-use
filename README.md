@@ -121,7 +121,8 @@ when needed. Live checks precede HID delivery, so external UI changes can still 
 
 ## Limits
 
-- One USB phone per server; more phones can join over Wi-Fi.
+- Several phones can connect at once over USB and/or Wi-Fi; each phone runs in its own worker
+  subprocess to isolate pymobiledevice3's process-global userspace network stack.
 - Tested on an iPhone 13 (iOS 27.0, USB and Wi-Fi) and an iPhone SE (iOS 27.0.1, USB), also
   both at once.
   Multi-touch and long sessions are not tested yet.

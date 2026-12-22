@@ -12,7 +12,7 @@
 ## Next
 
 - [x] Several phones at once: one over USB plus any number over Wi-Fi.
-- [ ] Several USB phones on one server (today: one, because the userspace tunnel is per process).
+- [x] Several USB phones on one server (each phone runs in its own worker subprocess).
 - [ ] Faster Wi-Fi start and frame rate; recover when `remoted` takes the connection back.
 - [ ] Typing and clicking from the Mac keyboard and mouse in the Web UI.
 - [ ] Multi-touch gestures (pinch, rotate) in MCP.
