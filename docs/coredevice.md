@@ -18,6 +18,12 @@ The server opens Xcode's CoreDevice services on the phone through an RSD tunnel
 - **Wi-Fi bitrate:** over Wi-Fi the stream is capped at 2 Mbit/s instead of the 6 Mbit/s Xcode
   negotiates, to halve radio traffic and the heat that comes with it. The picture is softer under
   motion. The phone honours the cap but ignores requests for a smaller resolution.
+- **Dual-display phones (iPhone Duo):** selects the active integrated display from
+  `DeviceInfoService.get_display_info()`, routes touches to the `UniversalHIDService` surface whose
+  `displayUUID` matches that display's `uniqueId` (`257` outer, `258` inner on `iPhone19,4`),
+  rotates streamed frames upright when `currentOrientation` is `rot90`/`rot180`/`rot270` with
+  matching inverse touch coordinate mapping, passes the active `displayId` and point bounds to
+  `remoteAXService` hit-testing, and watches for fold/unfold/rotation changes live.
 - **Fallback:** with an older Developer Disk Image the phone publishes neither service. The
   backend then uses screenshots (CoreDevice screen capture or DVT) and reports why input is
   unavailable.

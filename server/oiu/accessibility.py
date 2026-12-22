@@ -212,7 +212,7 @@ class Tree:
         return '\n'.join(rows), refs
 
 
-def request_archive(request_type, obj, attribute=0, point=None):
+def request_archive(request_type, obj, attribute=0, point=None, display_id=0):
     """Encode the small, fixed set of read requests needed for target checks."""
     objects = ['$null']
 
@@ -238,7 +238,7 @@ def request_archive(request_type, obj, attribute=0, point=None):
         translated['pid'] = 0
         translated['isApplicationElement'] = False
         value = add({'$class': klass('NSValue'), 'NS.special': 1, 'NS.pointval': add('{%s, %s}' % point)})
-        parameters = dictionary({'point': value, 'displayId': add(0)})
+        parameters = dictionary({'point': value, 'displayId': add(display_id)})
     root = add({'$class': klass('AXPTranslatorRequest'), 'requestType': request_type,
                 'attributeType': attribute, 'actionType': 0, 'clientType': 0 if point else 2,
                 'translation': add(translated), 'parameters': parameters})
@@ -248,8 +248,10 @@ def request_archive(request_type, obj, attribute=0, point=None):
 
 class AccessibilitySession:
     """One subscription, one reader and at most one live request, all on the backend loop."""
-    def __init__(self, rsd):
+    def __init__(self, rsd, display_id=0, display_bounds=None):
         self.rsd = rsd
+        self.display_id = display_id
+        self.display_bounds = display_bounds
         self.provider = None
         self.reader = None
         self.tree = None
@@ -380,7 +382,7 @@ class AccessibilitySession:
             async with asyncio.timeout(4):
                 # Wait for both the DTX acknowledgement and the matching AX response.
                 await self.provider.dtx._ctrl_channel.invoke('processDataFromHost:',
-                    request_archive(request_type, obj, attribute, point))
+                    request_archive(request_type, obj, attribute, point, display_id=self.display_id))
                 response = await future
                 if response.get('error') != 0:
                     raise AXError('targetChanged', 'Accessibility target could not be checked')
@@ -412,6 +414,9 @@ class AccessibilitySession:
             raise AXError('targetNotHittable', 'Target is hidden, disabled or unavailable for interaction')
         x, y, w, h = geometry(current.get(21), 4)
         bx, by, bw, bh = geometry(old.attributes[old.root].get(21), 4)
+        if self.display_bounds is not None:
+            bx, by = 0, 0
+            bw, bh = self.display_bounds
         px, py = geometry(current.get(1), 2)
         if not (w > 0 and h > 0 and bw > 0 and bh > 0 and bx == by == 0
                 and x <= px <= x + w and y <= py <= y + h and 0 < px < bw and 0 < py < bh):

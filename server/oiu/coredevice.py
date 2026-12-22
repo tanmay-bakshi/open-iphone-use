@@ -37,6 +37,116 @@ BUTTONS = dict(home=(0x0C, 0x40), home_button=(0x0C, 0x40), lock=(0x0C, 0x30), v
 WIFI_MAX_BITRATE = 2_000_000
 # A static screen sends no new video frames; resend the last one so captures stay fresh.
 STILL_FRAME_SECONDS = .5
+# Poll active integrated display and orientation (handles iPhone Duo fold/unfold and rotation).
+DISPLAY_POLL_SECONDS = .75
+VALID_ORIENTATIONS = ('rot0', 'rot90', 'rot180', 'rot270')
+DEFAULT_TOUCH_SERVICE_ID = 257
+
+
+class DisplayChangedError(OSError):
+    """Raised when the device switches active integrated display (e.g. iPhone Duo fold/unfold)."""
+
+
+def normalize_orientation(value):
+    return value if value in VALID_ORIENTATIONS else 'rot0'
+
+
+def ui_to_panel(x, y, orientation='rot0'):
+    """Map upright UI fraction coordinates [0..1] to native portrait panel digitizer coordinates."""
+    orientation = normalize_orientation(orientation)
+    if orientation == 'rot90':
+        return y, 1.0 - x
+    if orientation == 'rot180':
+        return 1.0 - x, 1.0 - y
+    if orientation == 'rot270':
+        return 1.0 - y, x
+    return x, y
+
+
+def panel_to_ui(px, py, orientation='rot0'):
+    """Inverse of ui_to_panel: map native panel fractions to upright UI fractions."""
+    orientation = normalize_orientation(orientation)
+    if orientation == 'rot90':
+        return 1.0 - py, px
+    if orientation == 'rot180':
+        return 1.0 - px, 1.0 - py
+    if orientation == 'rot270':
+        return py, 1.0 - px
+    return px, py
+
+
+def display_point_bounds(display):
+    """Return (width, height) in UI points for a CoreDevice display entry, or None."""
+    if not isinstance(display, dict):
+        return None
+    bounds = display.get('bounds')
+    scale = display.get('pointScale')
+    if (isinstance(bounds, list) and len(bounds) == 2
+            and isinstance(bounds[1], list) and len(bounds[1]) == 2
+            and isinstance(scale, (int, float)) and scale > 0):
+        w, h = float(bounds[1][0]) / float(scale), float(bounds[1][1]) / float(scale)
+        if w > 0 and h > 0:
+            return (w, h)
+    return None
+
+
+def default_display():
+    return dict(display_id=1, unique_id=None, orientation='rot0', device_name='primary', point_bounds=None)
+
+
+def select_display(display_info):
+    """Select the active integrated display from DeviceInfoService.get_display_info()."""
+    if not isinstance(display_info, dict):
+        return default_display()
+    displays = [d for d in display_info.get('displays', []) if isinstance(d, dict) and type(d.get('displayId')) is int and not d.get('external')]
+    if not displays:
+        return default_display()
+    integrated = [d for d in displays if isinstance(d.get('type'), dict) and 'integrated' in d['type']]
+    candidates = integrated or displays
+    active = [d for d in candidates if d.get('active') is True]
+    if active:
+        lit = [d for d in active if d.get('backlightState') == 'activeOn']
+        chosen = lit[0] if lit else active[0]
+    else:
+        lit = [d for d in candidates if d.get('backlightState') == 'activeOn']
+        if lit:
+            chosen = lit[0]
+        else:
+            primary = [d for d in candidates if d.get('primary') is True]
+            chosen = primary[0] if primary else next((d for d in candidates if d['displayId'] == 1), candidates[0])
+    return dict(
+        display_id=chosen['displayId'],
+        unique_id=chosen.get('uniqueId') or None,
+        orientation=normalize_orientation(chosen.get('currentOrientation')),
+        device_name=chosen.get('deviceName') or f"display-{chosen['displayId']}",
+        point_bounds=display_point_bounds(chosen),
+    )
+
+
+def select_touch_service_id(connected_services, unique_id):
+    """Match a display's uniqueId to its dtuhidd touchscreen _ServiceID (e.g. 257 outer, 258 inner)."""
+    if unique_id and isinstance(connected_services, dict):
+        for service in connected_services.get('connectedServices', []):
+            if (isinstance(service, dict)
+                    and service.get('displayUUID') == unique_id
+                    and type(service.get('_ServiceID')) is int):
+                return service['_ServiceID']
+    return DEFAULT_TOUCH_SERVICE_ID
+
+
+async def query_active_display(rsd):
+    try:
+        from pymobiledevice3.remote.core_device.device_info import DeviceInfoService
+        async with DeviceInfoService(rsd) as info_service:
+            return select_display(await info_service.get_display_info())
+    except Exception:
+        return default_display()
+
+
+def _ax_args(display):
+    display_id = display.get('display_id', 1)
+    # Keep displayId=0 on single/primary display 1 to match existing verified behavior.
+    return (display_id if display_id > 1 else 0), display.get('point_bounds')
 # PyTCP's userspace stack is a process-global singleton. The server runs each phone's
 # CoreDeviceBackend inside its own worker subprocess (oiu.worker) so multiple USB phones can be
 # connected side by side alongside Wi-Fi phones.
@@ -52,12 +162,26 @@ def held(modifier, usage):
     return tuple(0xE0 + bit for bit in range(8) if modifier >> bit & 1) + ((usage,) if usage else ())
 
 
-def jpeg(image_bytes=None, bgra=None, size=None):
+def rotate_image(image, orientation='rot0'):
+    from PIL import Image
+    orientation = normalize_orientation(orientation)
+    if orientation == 'rot90':
+        return image.transpose(Image.Transpose.ROTATE_270)
+    if orientation == 'rot180':
+        return image.transpose(Image.Transpose.ROTATE_180)
+    if orientation == 'rot270':
+        return image.transpose(Image.Transpose.ROTATE_90)
+    return image
+
+
+def jpeg(image_bytes=None, bgra=None, size=None, orientation='rot0'):
     from PIL import Image
     image = Image.frombuffer('RGB', size, bgra, 'raw', 'BGRX', 0, 1) if bgra else Image.open(io.BytesIO(image_bytes))
     with image:
+        rgb = image.convert('RGB')
+        rotated = rotate_image(rgb, orientation)
         output = io.BytesIO()
-        image.convert('RGB').save(output, format='JPEG', quality=80)
+        rotated.save(output, format='JPEG', quality=80)
         return output.getvalue()
 
 
@@ -119,9 +243,15 @@ class ScreenshotConnection:
     hid = None
     latency = 0
 
-    def __init__(self, rsd, reason=HID_UNAVAILABLE):
+    def __init__(self, rsd, reason=HID_UNAVAILABLE, display=None):
         self.rsd, self.reason = rsd, reason
-        self.accessibility = AccessibilitySession(rsd)
+        self.display = display or default_display()
+        self.display_id = self.display['display_id']
+        self.display_name = self.display['device_name']
+        self.orientation = self.display['orientation']
+        self.touch_service_id = None
+        ax_display_id, ax_bounds = _ax_args(self.display)
+        self.accessibility = AccessibilitySession(rsd, display_id=ax_display_id, display_bounds=ax_bounds)
 
     hid_available = False
 
@@ -130,12 +260,12 @@ class ScreenshotConnection:
             from pymobiledevice3.remote.core_device.screen_capture_service import ScreenCaptureService
             async with ScreenCaptureService(self.rsd) as service:
                 while True:
-                    yield await asyncio.to_thread(jpeg, (await service.capture_screenshot())['image'])
+                    yield await asyncio.to_thread(jpeg, (await service.capture_screenshot())['image'], orientation=self.orientation)
         from pymobiledevice3.services.dvt.instruments.dvt_provider import DvtProvider
         from pymobiledevice3.services.dvt.instruments.screenshot import Screenshot
         async with DvtProvider(self.rsd) as dvt, Screenshot(dvt) as service:
             while True:
-                yield await asyncio.to_thread(jpeg, await service.get_screenshot())
+                yield await asyncio.to_thread(jpeg, await service.get_screenshot(), orientation=self.orientation)
 
     async def touch_service(self):
         raise OSError(self.reason)
@@ -163,17 +293,60 @@ def stream_connection():
         # Frames still in the encoder when an input ends may predate its effect.
         latency = .15
 
-        def __init__(self, rsd):
-            super().__init__(rsd)
-            self.accessibility = AccessibilitySession(rsd)
+        def __init__(self, rsd, display=None):
+            display = display or default_display()
+            super().__init__(rsd, display_id=display['display_id'])
+            self.display = display
+            self.display_name = display['device_name']
+            self.display_unique_id = display['unique_id']
+            self.orientation = display['orientation']
+            self.touch_service_id = DEFAULT_TOUCH_SERVICE_ID
+            ax_display_id, ax_bounds = _ax_args(display)
+            self.accessibility = AccessibilitySession(rsd, display_id=ax_display_id, display_bounds=ax_bounds)
             self.latency = .03 if rsd.is_in_process_tunnel else .15
             self.updated = asyncio.Event()
             self.tasks = []
-            self.service = self.transport = None
+            self.service = self.transport = self._info_service = None
+            self._display_changed = None
+            self._orientation_dirty = False
+
+        @property
+        def display_id(self):
+            return self._display_id
 
         @property
         def hid(self):
             return self._uhs
+
+        async def _resolve_touch_service(self):
+            if not self.display_unique_id:
+                self.touch_service_id = DEFAULT_TOUCH_SERVICE_ID
+                return
+            try:
+                services = await self._uhs.list_connected_services()
+                self.touch_service_id = select_touch_service_id(services, self.display_unique_id)
+            except Exception:
+                self.touch_service_id = DEFAULT_TOUCH_SERVICE_ID
+
+        async def _display_watch_loop(self):
+            while True:
+                await asyncio.sleep(DISPLAY_POLL_SECONDS)
+                if self._info_service is None:
+                    return
+                try:
+                    current = select_display(await self._info_service.get_display_info())
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    continue
+                if current['display_id'] != self._display_id:
+                    self._display_changed = f"Active display changed from {self._display_id} to {current['display_id']}"
+                    self.updated.set()
+                    return
+                if current['orientation'] != self.orientation:
+                    self.orientation = current['orientation']
+                    self._orientation_dirty = True
+                    self.updated.set()
 
         async def open(self):
             require_video_stream_support(self._rsd)
@@ -195,9 +368,19 @@ def stream_connection():
             self._rtcp_dest = (self._sender_ip, port) if port else None
             self._active_transport = self.transport
             self._loop = asyncio.get_running_loop()
+            if self.display_unique_id is not None:
+                try:
+                    from pymobiledevice3.remote.core_device.device_info import DeviceInfoService
+                    info_service = DeviceInfoService(self._rsd)
+                    await info_service.connect()
+                    self._info_service = info_service
+                except Exception:
+                    self._info_service = None
             self.tasks = [asyncio.create_task(self._udp_recv_and_pipe(self.transport)),
                           asyncio.create_task(self._decoder_refresh_loop()),
                           asyncio.create_task(self._rtcp_send_loop(self.transport))]
+            if self._info_service is not None:
+                self.tasks.append(asyncio.create_task(self._display_watch_loop()))
             await asyncio.sleep(TOUCH_AUTH_SETTLE_SECONDS)
 
         async def start_capped_stream(self, receiver, max_bitrate):
@@ -249,27 +432,43 @@ def stream_connection():
         async def frames(self):
             last = None
             while True:
+                if self._display_changed:
+                    raise DisplayChangedError(self._display_changed)
                 with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(self.updated.wait(), STILL_FRAME_SECONDS)
-                if self.updated.is_set() or last is None:
+                if self._display_changed:
+                    raise DisplayChangedError(self._display_changed)
+                if self.updated.is_set() or self._orientation_dirty or last is None:
                     await self.updated.wait()
+                    if self._display_changed:
+                        raise DisplayChangedError(self._display_changed)
                     self.updated.clear()
-                    last = await asyncio.to_thread(jpeg, bgra=self._latest_frame, size=(self._fb_width, self._fb_height))
-                yield last
+                    self._orientation_dirty = False
+                    if self._latest_frame is not None and self._fb_width > 0 and self._fb_height > 0:
+                        last = await asyncio.to_thread(
+                            jpeg, bgra=self._latest_frame, size=(self._fb_width, self._fb_height),
+                            orientation=self.orientation)
+                if last is not None:
+                    yield last
 
         async def touch_service(self):
+            fresh = self._uhs is None
             await self._ensure_hid()
+            if fresh:
+                await self._resolve_touch_service()
             return self._uhs
 
         async def tap(self, x, y):
-            await (await self.touch_service()).multi_tap([(x, y)])
+            await (await self.touch_service()).multi_tap([(x, y)], service_id=self.touch_service_id)
 
         async def drag(self, x1, y1, x2, y2, duration):
-            await (await self.touch_service()).multi_drag([(x1, y1, x2, y2)], steps=max(8, round(duration * 60)), duration=duration)
+            await (await self.touch_service()).multi_drag(
+                [(x1, y1, x2, y2)], steps=max(8, round(duration * 60)), duration=duration,
+                service_id=self.touch_service_id)
 
         async def release(self, x, y):
             if self._uhs is None: return
-            await self._uhs.send_touchscreen(TOUCHSCREEN_STATE_RELEASE, x, y)
+            await self._uhs.send_touchscreen(TOUCHSCREEN_STATE_RELEASE, x, y, service_id=self.touch_service_id)
             if self._kb_service_id is not None: await self._uhs.send_keyboard(self._kb_service_id, ())
 
         async def button(self, page, code):
@@ -294,6 +493,9 @@ def stream_connection():
             for task in self.tasks:
                 with contextlib.suppress(BaseException): await task
             await self._stop_hid()
+            if self._info_service is not None:
+                with contextlib.suppress(Exception): await self._info_service.close()
+                self._info_service = None
             if self._transcoder is not None:
                 with contextlib.suppress(Exception): self._transcoder.close()
             if self.transport is not None:
@@ -333,16 +535,17 @@ async def tunnel(udid):
 async def open_connection(udid):
     async with tunnel(udid) as (rsd, transport):
         services = rsd.peer_info.get('Services', {})
-        connection = ScreenshotConnection(rsd)
+        display = await query_active_display(rsd)
+        connection = ScreenshotConnection(rsd, display=display)
         if HID_SERVICE in services and DISPLAY_SERVICE in services:
-            stream = stream_connection()(rsd)
+            stream = stream_connection()(rsd, display=display)
             try:
                 await stream.open()
                 connection = stream
             except Exception as error:  # Media in use (camera, microphone) or a wedged daemon.
                 await stream.aclose()
                 connection = ScreenshotConnection(rsd, 'The screen stream that authorizes input did not start: '
-                                                       + (str(error) or type(error).__name__))
+                                                       + (str(error) or type(error).__name__), display=display)
         connection.transport = transport
         try:
             yield connection
@@ -376,13 +579,22 @@ class CoreDeviceBackend:
         connection = self.connection
         if self.error or connection is None: return 'Not connected: ' + (self.error or 'reconnecting')
         if not connection.hid_available: return 'Screen only: ' + connection.reason
-        return 'Connected over ' + getattr(connection, 'transport', 'USB')
+        transport = getattr(connection, 'transport', 'USB')
+        display_id = getattr(connection, 'display_id', 1)
+        orientation = normalize_orientation(getattr(connection, 'orientation', 'rot0'))
+        if display_id != 1 or orientation != 'rot0':
+            extra = []
+            if display_id != 1: extra.append(f'display {display_id}')
+            if orientation != 'rot0': extra.append(orientation)
+            return f"Connected over {transport} ({', '.join(extra)})"
+        return 'Connected over ' + transport
 
     def is_fresh(self):
         return bool(not self.closed and self.at and time.monotonic() - self.at <= 5)
 
     async def run(self):
         while not self.closed:
+            immediate_retry = False
             try:
                 async with self.opener(self.udid) as connection:
                     self.connection, self.error = connection, ''
@@ -392,11 +604,16 @@ class CoreDeviceBackend:
                         self.deliver(await anext(frames), requested)
             except asyncio.CancelledError:
                 raise
+            except DisplayChangedError:
+                # Active integrated display switched (e.g. fold/unfold): reconnect immediately.
+                self.error = 'Switching active display'
+                immediate_retry = True
             except Exception as error:  # Tunnel, pairing and service errors are reported, then retried.
                 self.error = str(error) or type(error).__name__
             finally:
                 self.connection = None
-            await asyncio.sleep(self.RETRY_SECONDS)
+            if not immediate_retry:
+                await asyncio.sleep(self.RETRY_SECONDS)
 
     def deliver(self, image, requested):
         # A screenshot requested before an input ended may predate its effect.
@@ -450,6 +667,7 @@ class CoreDeviceBackend:
                     await connection.press(held(*stroke(character)))
                 await asyncio.sleep(.5)
             return 'Input is ready'
+        orientation = normalize_orientation(getattr(connection, 'orientation', 'rot0'))
         if operation == 'pointer_move':
             self.point = (fraction(args['x']), fraction(args['y']))
             return 'Touch target set to (%s,%s); nothing was touched' % self.point
@@ -457,7 +675,7 @@ class CoreDeviceBackend:
             if operation == 'click' and args.get('button', 'left') != 'left':
                 raise ValueError('Only a primary touch is supported')
             if operation == 'pointer_tap': self.point = (fraction(args['x']), fraction(args['y']))
-            await connection.tap(units(self.point[0]), units(self.point[1]))
+            await connection.tap(*map(units, ui_to_panel(self.point[0], self.point[1], orientation)))
             return 'Touched (%s,%s)' % self.point
         if operation == 'type_text':
             text = args['text']
@@ -479,7 +697,9 @@ class CoreDeviceBackend:
             if not amount: return 'Nothing to scroll'
             # Positive dy moves content up, as the HID wheel path does: drag the finger up.
             half = max(.05, min(.3, abs(amount) / 1200 * .3)) * (1 if amount > 0 else -1)
-            await connection.drag(units(.5), units(.5 + half), units(.5), units(.5 - half), .3)
+            start = ui_to_panel(.5, .5 + half, orientation)
+            end = ui_to_panel(.5, .5 - half, orientation)
+            await connection.drag(*map(units, start + end), .3)
             return None
         if operation in ('swipe', 'advance_feed'):
             direction = args.get('profile', 'up') if operation == 'swipe' else ('up' if args.get('dy', 1) == 1 else 'down')
@@ -487,7 +707,7 @@ class CoreDeviceBackend:
             if operation == 'advance_feed' and args.get('dy', 1) not in (-1, 1): raise ValueError('Feed dy must be 1 or -1')
             start = {'up': (.5, .7), 'down': (.5, .3), 'left': (.75, .5), 'right': (.25, .5)}[direction]
             end = {'up': (.5, .3), 'down': (.5, .7), 'left': (.25, .5), 'right': (.75, .5)}[direction]
-            await connection.drag(*map(units, start + end), .25)
+            await connection.drag(*map(units, ui_to_panel(*start, orientation) + ui_to_panel(*end, orientation)), .25)
             return 'Dragged ' + direction + (', always verify the next item in the returned frame' if operation == 'advance_feed' else '')
         raise ValueError('Unknown control operation')
 
@@ -541,7 +761,9 @@ class CoreDeviceBackend:
             except Exception as error:
                 raise AXError('accessibilityUnavailable', str(error) or 'Accessibility target check failed') from error
             # No await between admission and entering the existing HID path.
-            self.point = point
+            # Accessibility coordinates are already in native panel space.
+            orientation = normalize_orientation(getattr(connection, 'orientation', 'rot0'))
+            self.point = panel_to_ui(point[0], point[1], orientation)
             await connection.tap(*map(units, point))
             message = 'Touched checked accessibility target'
         else:
@@ -581,6 +803,10 @@ class CoreDeviceBackend:
             connection = self.connection
             return dict(ok=True, message=self.label, status=dict(
                 connection=getattr(connection, 'transport', None), max_bitrate=getattr(connection, 'max_bitrate', None),
+                display_id=getattr(connection, 'display_id', None),
+                display_name=getattr(connection, 'display_name', None),
+                orientation=normalize_orientation(getattr(connection, 'orientation', 'rot0')) if connection is not None else None,
+                touch_service_id=getattr(connection, 'touch_service_id', None),
                 udid=self.udid, connected=connection is not None,
                 hid_available=bool(connection and connection.hid_available), captureActive=self.is_fresh(),
                 sharing_active=self.is_fresh(), error=self.error))
@@ -609,7 +835,9 @@ class CoreDeviceBackend:
         if running: running.cancel()
         connection = self.connection
         if connection is not None and connection.hid is not None:
-            try: asyncio.run_coroutine_threadsafe(connection.release(units(self.point[0]), units(self.point[1])), self.loop).result(3)
+            orientation = normalize_orientation(getattr(connection, 'orientation', 'rot0'))
+            px, py = ui_to_panel(self.point[0], self.point[1], orientation)
+            try: asyncio.run_coroutine_threadsafe(connection.release(units(px), units(py)), self.loop).result(3)
             except Exception: pass  # Best effort: the session may already be gone.
         return dict(ok=True, message='Input canceled and released for this phone')
 
